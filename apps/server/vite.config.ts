@@ -6,11 +6,16 @@ import { defineConfig, mergeConfig } from "vite-plus";
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
+import {
+  formatRiparianEditionStamp,
+  RIPARIAN_EDITION_STAMP,
+} from "../../scripts/lib/riparian-edition-bundle.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
 import packageJson from "./package.json" with { type: "json" };
 import { WeightedShardSequencer } from "./src/testUtils/weightedShardSequencer.ts";
 import { resolveBuildRiparianEdition } from "@t3tools/shared/riparianEdition";
 import { resolveBuildModelManifestUrl } from "./src/riparian/endpoints.ts";
+import { resolveRiparianUpdateBuildConfig } from "../../scripts/lib/riparian-update-config.ts";
 
 // NSIS install time tracks file count, not bytes.
 import { cliAssets } from "../../scripts/lib/cli-assets.ts";
@@ -22,6 +27,10 @@ import {
 export { shouldBundleCliDependency };
 
 const repoEnv = loadRepoEnv();
+const riparianUpdateConfig = resolveRiparianUpdateBuildConfig({
+  env: repoEnv,
+  edition: resolveBuildRiparianEdition(repoEnv),
+});
 const serverManifestPath = NodePath.join(import.meta.dirname, "package.json");
 // The desktop packager passes APP_VERSION; it can equal the manifest at a commit tagged otherwise.
 const buildVersion =
@@ -98,6 +107,19 @@ export default mergeConfig(
     pack: {
       plugins: [
         {
+          // Packaging checks this stamp so a bundle is never shipped as the other edition.
+          // SEA builds take a single chunk, so build-exe stamps the `t3` executable afterwards.
+          name: "riparian:edition",
+          generateBundle() {
+            if (packExecutable) return;
+            this.emitFile({
+              type: "asset",
+              fileName: RIPARIAN_EDITION_STAMP,
+              source: formatRiparianEditionStamp(resolveBuildRiparianEdition(repoEnv)),
+            });
+          },
+        },
+        {
           // Every server module reads its version from this manifest import.
           name: "t3code:build-version",
           load(id) {
@@ -159,6 +181,9 @@ export default mergeConfig(
         __T3CODE_BUILD_CHANNEL__: JSON.stringify(cliBuildChannel),
         __T3CODE_TELEMETRY_CHANNEL__: JSON.stringify(telemetryChannel),
         __T3CODE_BUILD_RELAY_URL__: JSON.stringify(repoEnv.T3CODE_RELAY_URL?.trim() ?? ""),
+        __T3CODE_BUILD_HOSTED_APP_URL__: JSON.stringify(
+          repoEnv.T3CODE_HOSTED_APP_URL?.trim() ?? "",
+        ),
         __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
           repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
         ),
@@ -179,6 +204,13 @@ export default mergeConfig(
         ),
         __T3CODE_BUILD_RIPARIAN_EDITION__: JSON.stringify(resolveBuildRiparianEdition(repoEnv)),
         __T3CODE_BUILD_MODEL_MANIFEST_URL__: JSON.stringify(resolveBuildModelManifestUrl(repoEnv)),
+        __T3CODE_BUILD_RIPARIAN_UPDATE_FEED_URL__: JSON.stringify(riparianUpdateConfig.feedUrl),
+        __T3CODE_BUILD_RIPARIAN_UPDATE_ALLOW_NIGHTLY__: JSON.stringify(
+          riparianUpdateConfig.allowNightly,
+        ),
+        __T3CODE_BUILD_RIPARIAN_RELEASE_PUBLIC_KEYS__: JSON.stringify(
+          riparianUpdateConfig.releasePublicKeys,
+        ),
       },
     },
     test: {

@@ -18,6 +18,12 @@ import {
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
+import {
+  getRiparianEditionIdentity,
+  parseRiparianEdition,
+  type RiparianEdition,
+} from "@t3tools/shared/riparianEdition";
+import { riparianChannelFeedUrl } from "@t3tools/shared/riparianUpdateFeed";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
@@ -42,7 +48,21 @@ import {
 } from "./lib/cli-external-packages.ts";
 import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
+import {
+  RIPARIAN_EDITION_STAMP,
+  findClerkDependencies,
+  findClerkSourceModules,
+  findCloudOnlyRuntimeReferences,
+  parseRiparianEditionStamp,
+} from "./lib/riparian-edition-bundle.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
+import {
+  addDatabaseMigrationToManifest,
+  isDesktopUpdateManifestName,
+  latestServerMigrationId,
+  parseKeySet,
+  resolveCloudUpdateFeedRoot,
+} from "./lib/riparian-update-config.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -63,7 +83,7 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
-const DESKTOP_APP_ID = "ai.riparian.racode";
+const RIPARIAN_EDITIONS = ["cloud", "onprem"] as const;
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
@@ -189,6 +209,7 @@ interface BuildCliInput {
   readonly mockUpdates: Option.Option<boolean>;
   readonly mockUpdateServerPort: Option.Option<number>;
   readonly wslRuntime: Option.Option<string>;
+  readonly edition: Option.Option<RiparianEdition>;
 }
 
 function detectHostBuildPlatform(hostPlatform: string): typeof BuildPlatform.Type | undefined {
@@ -506,12 +527,44 @@ export class DesktopIconSourceMissingError extends Schema.TaggedError<DesktopIco
 export class DesktopDmgBackgroundSourceMissingError extends Schema.TaggedError<DesktopDmgBackgroundSourceMissingError>()(
   "DesktopDmgBackgroundSourceMissingError",
   {
-    channel: Schema.Literals(["latest", "nightly"]),
+    channel: Schema.Literals(["latest", "nightly", "onprem-latest", "onprem-nightly"]),
     sourcePath: Schema.String,
   },
 ) {
   override get message(): string {
     return `Desktop ${this.channel} DMG background source is missing at ${this.sourcePath}`;
+  }
+}
+
+export class InvalidRiparianBuildEditionError extends Schema.TaggedError<InvalidRiparianBuildEditionError>()(
+  "InvalidRiparianBuildEditionError",
+  { value: Schema.String },
+) {
+  override get message(): string {
+    return `RIPARIAN_EDITION must be "cloud" or "onprem", not "${this.value}".`;
+  }
+}
+
+export class RiparianEditionMismatchError extends Schema.TaggedError<RiparianEditionMismatchError>()(
+  "RiparianEditionMismatchError",
+  {
+    artifact: Schema.String,
+    artifactPath: Schema.String,
+    expected: Schema.Literals(RIPARIAN_EDITIONS),
+    found: Schema.NullOr(Schema.Literals(RIPARIAN_EDITIONS)),
+  },
+) {
+  override get message(): string {
+    return `${this.artifact} at ${this.artifactPath} was built as ${this.found ?? "an unknown edition"}, not ${this.expected}. Rebuild it with RIPARIAN_EDITION=${this.expected}.`;
+  }
+}
+
+export class OnPremBundleContainsClerkError extends Schema.TaggedError<OnPremBundleContainsClerkError>()(
+  "OnPremBundleContainsClerkError",
+  { findings: Schema.Array(Schema.String) },
+) {
+  override get message(): string {
+    return `RA Code On-Prem must carry no Clerk code, but the package contains:\n${this.findings.join("\n")}`;
   }
 }
 
@@ -960,6 +1013,7 @@ interface ResolvedBuildOptions {
   readonly mockUpdates: boolean;
   readonly mockUpdateServerPort: number | undefined;
   readonly wslRuntime: string | undefined;
+  readonly edition: RiparianEdition;
 }
 
 interface StagePackageJson {
@@ -1302,7 +1356,8 @@ export function resolveMacPasskeySigningConfiguration(
   }
 
   return {
-    appId: DESKTOP_APP_ID,
+    // Clerk passkeys exist only in Cloud builds.
+    appId: getRiparianEditionIdentity("cloud").appId,
     teamId,
     rpDomains: uniqueRpDomains,
     provisioningProfilePath,
@@ -1666,6 +1721,7 @@ const BuildEnvConfig = Config.all({
   mockUpdates: Config.Boolean("T3CODE_DESKTOP_MOCK_UPDATES").pipe(Config.withDefault(false)),
   mockUpdateServerPort: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
   wslRuntime: Config.String("T3CODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
+  edition: Config.String("RIPARIAN_EDITION").pipe(Config.option),
 });
 
 const MockUpdateServerPortSchema = Schema.NumberFromString.check(
@@ -1759,6 +1815,16 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   const wslRuntime =
     Option.getOrUndefined(input.wslRuntime) ?? Option.getOrUndefined(env.wslRuntime);
 
+  const configuredEdition = Option.getOrUndefined(env.edition)?.trim();
+  const edition = Option.isSome(input.edition)
+    ? input.edition.value
+    : configuredEdition
+      ? yield* Effect.try({
+          try: () => parseRiparianEdition(configuredEdition),
+          catch: () => new InvalidRiparianBuildEditionError({ value: configuredEdition }),
+        })
+      : "cloud";
+
   return {
     platform,
     target,
@@ -1772,6 +1838,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     mockUpdates,
     mockUpdateServerPort,
     wslRuntime,
+    edition,
   } satisfies ResolvedBuildOptions;
 });
 
@@ -1848,6 +1915,7 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
   repoRoot: string,
   appVersion: string,
   verbose: boolean,
+  edition: RiparianEdition = "cloud",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1873,7 +1941,8 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
           ChildProcess.make(spawnCommand.command, spawnCommand.args, {
             cwd: repoRoot,
             shell: spawnCommand.shell,
-            env: { APP_VERSION: appVersion },
+            // An explicit edition wins over any Riparian auth mode in the environment.
+            env: { APP_VERSION: appVersion, RIPARIAN_EDITION: edition },
             extendEnv: true,
           }),
           { label: "vp run build:desktop", verbose },
@@ -1906,8 +1975,11 @@ const buildDesktopBundlesUnlocked = Effect.fn("buildDesktopBundlesUnlocked")(fun
 });
 
 export const buildDesktopBundles = Effect.fn("buildDesktopBundles")(
-  (repoRoot: string, appVersion: string, verbose: boolean) =>
-    withDesktopBuildLock(repoRoot, buildDesktopBundlesUnlocked(repoRoot, appVersion, verbose)),
+  (repoRoot: string, appVersion: string, verbose: boolean, edition: RiparianEdition = "cloud") =>
+    withDesktopBuildLock(
+      repoRoot,
+      buildDesktopBundlesUnlocked(repoRoot, appVersion, verbose, edition),
+    ),
 );
 
 const desktopBuildProbeSucceeds = Effect.fn("desktopBuildProbeSucceeds")(function* (
@@ -2573,9 +2645,16 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
   yield* generateMacIconSet(sourcePng, iconIcnsPath, tmpRoot, path, verbose);
 });
 
+export type DesktopDmgBackgroundVariant = `${"" | "onprem-"}${"latest" | "nightly"}`;
+
+export const resolveDesktopDmgBackgroundVariant = (
+  channel: "latest" | "nightly",
+  edition: RiparianEdition,
+): DesktopDmgBackgroundVariant => (edition === "onprem" ? `onprem-${channel}` : channel);
+
 export const stageDesktopDmgBackground = Effect.fn("stageDesktopDmgBackground")(function* (
   stageResourcesDir: string,
-  channel: "latest" | "nightly",
+  channel: DesktopDmgBackgroundVariant,
   verbose: boolean,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2725,42 +2804,73 @@ const validateBundledClientAssets = Effect.fn("build-desktop-artifact.validateBu
 export function resolveDesktopRuntimeDependencies(
   dependencies: Record<string, string> | undefined,
   catalog: Record<string, string>,
+  edition: RiparianEdition = "cloud",
 ): Record<string, string> {
   if (!dependencies || Object.keys(dependencies).length === 0) {
     return {};
   }
 
   return resolveCatalogDependencies(
-    selectDesktopRuntimeExternalDependencies(dependencies),
+    selectDesktopRuntimeExternalDependencies(dependencies, edition),
     catalog,
     "apps/desktop",
   );
 }
 
-export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
+/** On-Prem packages name no real host: its app updates only from the server a user configures. */
+export const ONPREM_PLACEHOLDER_UPDATE_FEED_URL = "https://riparian-onprem.invalid/releases/t3code";
+
+/**
+ * electron-builder's generic publisher for a Riparian feed, so it writes `latest*.yml` for the
+ * channel folder (`/releases/t3code/<stable|nightly>/`) and unversioned AppImage names. The
+ * explicit `latest` channel keeps a `-nightly.` build from writing `nightly*.yml`: Riparian's
+ * folders, not manifest names, carry the channel.
+ */
+export const resolveRiparianPublishConfig = Effect.fn("resolveRiparianPublishConfig")(function* (
   updateChannel: "latest" | "nightly",
+  edition: RiparianEdition,
 ) {
+  if (edition === "onprem") {
+    return {
+      provider: "generic" as const,
+      channel: "latest" as const,
+      url: ONPREM_PLACEHOLDER_UPDATE_FEED_URL,
+    };
+  }
   const env = yield* Config.all({
-    updateRepository: Config.String("T3CODE_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
-    githubRepository: Config.String("GITHUB_REPOSITORY").pipe(Config.option),
+    feedUrl: Config.String("RIPARIAN_UPDATE_FEED_URL").pipe(Config.option),
+    installBaseUrl: Config.String("VITE_RIPARIAN_INSTALL_BASE_URL").pipe(Config.option),
+    keySet: Config.String("RIPARIAN_KEY_SET").pipe(Config.option),
   });
-  const rawRepo = (
-    Option.getOrUndefined(env.updateRepository)?.trim() ||
-    Option.getOrUndefined(env.githubRepository)?.trim() ||
-    ""
-  ).trim();
-  if (!rawRepo) return undefined;
-
-  const [owner, repo, ...rest] = rawRepo.split("/");
-  if (!owner || !repo || rest.length > 0) return undefined;
-
+  const root = resolveCloudUpdateFeedRoot(
+    {
+      RIPARIAN_UPDATE_FEED_URL: Option.getOrUndefined(env.feedUrl),
+      VITE_RIPARIAN_INSTALL_BASE_URL: Option.getOrUndefined(env.installBaseUrl),
+    },
+    parseKeySet(Option.getOrUndefined(env.keySet)),
+  );
   return {
-    provider: "github",
-    owner,
-    repo,
-    releaseType: updateChannel === "nightly" ? "prerelease" : "release",
-    ...(updateChannel === "nightly" ? { channel: "nightly" as const } : {}),
+    provider: "generic" as const,
+    channel: "latest" as const,
+    url: riparianChannelFeedUrl(root, updateChannel === "nightly" ? "nightly" : "stable"),
   };
+});
+
+/** Adds the server's migration head to every `latest*.yml` electron-builder wrote, before signing. */
+export const addDatabaseMigrationToUpdateManifests = Effect.fn(
+  "addDatabaseMigrationToUpdateManifests",
+)(function* (distDir: string, databaseMigration: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const manifests = (yield* fs.readDirectory(distDir)).filter(isDesktopUpdateManifestName);
+  for (const name of manifests) {
+    const file = path.join(distDir, name);
+    yield* fs.writeFileString(
+      file,
+      addDatabaseMigrationToManifest(yield* fs.readFileString(file), databaseMigration),
+    );
+  }
+  return manifests;
 });
 
 export function resolveDesktopUpdateChannel(version: string): "latest" | "nightly" {
@@ -2806,10 +2916,20 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
   return `${trimmed.slice(0, versionSeparator)}/${trimmed.slice(versionSeparator + 1)}`;
 }
 
-export function resolveDesktopProductName(version: string): string {
-  return resolveDesktopUpdateChannel(version) === "nightly"
-    ? "RA Code (Nightly)"
-    : (desktopPackageJson.productName ?? "RA Code");
+export function resolveDesktopProductName(
+  version: string,
+  edition: RiparianEdition = "cloud",
+): string {
+  const baseName = getRiparianEditionIdentity(edition).baseName;
+  return resolveDesktopUpdateChannel(version) === "nightly" ? `${baseName} (Nightly)` : baseName;
+}
+
+/** The primary executable electron-builder names after `productName` on Windows. */
+export function resolveWindowsAppExecutableName(
+  version: string,
+  edition: RiparianEdition = "cloud",
+): string {
+  return `${resolveDesktopProductName(version, edition)}.exe`;
 }
 
 export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
@@ -2827,12 +2947,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     | undefined,
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
+  edition: RiparianEdition = "cloud",
 ) {
+  const identity = getRiparianEditionIdentity(edition);
+  const appName = identity.baseName;
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
-    appId: DESKTOP_APP_ID,
-    productName: resolveDesktopProductName(version),
-    artifactName: "RA-Code-${version}-${arch}.${ext}",
+    appId: identity.appId,
+    productName: resolveDesktopProductName(version, edition),
+    artifactName: `${identity.artifactPrefix}-\${version}-\${arch}.\${ext}`,
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
@@ -2874,20 +2997,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     ],
   };
   const updateChannel = resolveDesktopUpdateChannel(version);
-  // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
+  // Missing publish config infers a GitHub feed from tokens, so preview builds set none explicitly.
+  // Every other build publishes to a Riparian feed, never upstream's GitHub releases.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
-    if (publishConfig) {
-      buildConfig.publish = [publishConfig];
-    } else if (mockUpdates) {
-      buildConfig.publish = [
-        {
-          provider: "generic",
-          url: resolveMockUpdateServerUrl(mockUpdateServerPort),
-        },
-      ];
-    }
+    buildConfig.publish = [
+      mockUpdates && edition === "cloud"
+        ? { provider: "generic", url: resolveMockUpdateServerUrl(mockUpdateServerPort) }
+        : yield* resolveRiparianPublishConfig(updateChannel, edition),
+    ];
   }
 
   if (platform === "mac") {
@@ -2900,24 +3018,15 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       extendInfo: {
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
-        NSLocalNetworkUsageDescription:
-          "RA Code connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
-        NSCalendarsUsageDescription:
-          "Commands you run in RA Code may need access to your calendars.",
-        NSCalendarsFullAccessUsageDescription:
-          "Commands you run in RA Code may need to read and write your calendar events.",
-        NSCalendarsWriteOnlyAccessUsageDescription:
-          "Commands you run in RA Code may need to add events to your calendars.",
-        NSScreenCaptureUsageDescription:
-          "RA Code captures the active window when you use the window capture shortcut.",
-        NSCameraUsageDescription:
-          "RA Code lets commands run by terminals and coding agents use the camera.",
-        NSMicrophoneUsageDescription:
-          "RA Code lets commands run by terminals and coding agents use the microphone.",
-        NSAppleEventsUsageDescription:
-          "RA Code lets commands run by terminals and coding agents control other apps.",
-        NSSpeechRecognitionUsageDescription:
-          "RA Code transcribes your dictation on this Mac when you choose Apple Speech.",
+        NSLocalNetworkUsageDescription: `${appName} connects to devices on your local network for remote environments and commands run by terminals and coding agents.`,
+        NSCalendarsUsageDescription: `Commands you run in ${appName} may need access to your calendars.`,
+        NSCalendarsFullAccessUsageDescription: `Commands you run in ${appName} may need to read and write your calendar events.`,
+        NSCalendarsWriteOnlyAccessUsageDescription: `Commands you run in ${appName} may need to add events to your calendars.`,
+        NSScreenCaptureUsageDescription: `${appName} captures the active window when you use the window capture shortcut.`,
+        NSCameraUsageDescription: `${appName} lets commands run by terminals and coding agents use the camera.`,
+        NSMicrophoneUsageDescription: `${appName} lets commands run by terminals and coding agents use the microphone.`,
+        NSAppleEventsUsageDescription: `${appName} lets commands run by terminals and coding agents control other apps.`,
+        NSSpeechRecognitionUsageDescription: `${appName} transcribes your dictation on this Mac when you choose Apple Speech.`,
         // macOS lists an app under Default web browser only when it opens web
         // pages as documents as well as http and https links (see protocols).
         CFBundleDocumentTypes: [
@@ -2931,8 +3040,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       },
       protocols: [
         {
-          name: "RA Code",
-          schemes: ["racode", "racode-dev"],
+          name: appName,
+          schemes: [identity.scheme, identity.devScheme],
         },
         {
           name: "Web site URL",
@@ -2953,8 +3062,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (platform === "mac" && target === "dmg") {
     buildConfig.dmg = {
       // Finder caches DMG backgrounds by volume name; give each installer its own.
-      title: `${resolveDesktopProductName(version)} ${version} Installer`,
-      background: `dmg/dmg-background-${updateChannel}.png`,
+      title: `${resolveDesktopProductName(version, edition)} ${version} Installer`,
+      background: `dmg/dmg-background-${resolveDesktopDmgBackgroundVariant(updateChannel, edition)}.png`,
       window: {
         width: 640,
         // DMG bounds include Finder's 32px title bar; keep that artwork strip clear.
@@ -2977,21 +3086,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     buildConfig.afterPack = path.join(repoRoot, "scripts/linux-after-pack.ts");
     buildConfig.linux = {
       target: target === "AppImage" ? [target, "deb"] : [target],
-      executableName: "racode",
+      executableName: identity.executableName,
       icon: "icons",
       category: "Development",
       synopsis: "RiparianAi Code — Desktop GUI for coding agents",
       maintainer: "RiparianAi <support@riparianai.dev>",
       protocols: [
         {
-          name: "RA Code",
-          schemes: ["racode", "racode-dev"],
+          name: appName,
+          schemes: [identity.scheme, identity.devScheme],
         },
       ],
       desktop: {
         entry: {
           // Match Electron's WM_CLASS from setDesktopName so docks use this launcher.
-          StartupWMClass: "ai.riparian.RACode",
+          StartupWMClass: identity.linuxWmClass,
         },
       },
     };
@@ -2999,14 +3108,16 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     if (buildConfig.publish) {
       buildConfig.appImage = {
         artifactName:
-          updateChannel === "nightly" ? "RA-Code-Nightly-${arch}.${ext}" : "RA-Code-${arch}.${ext}",
+          updateChannel === "nightly"
+            ? `${identity.artifactPrefix}-Nightly-\${arch}.\${ext}`
+            : `${identity.artifactPrefix}-\${arch}.\${ext}`,
       };
     }
     buildConfig.deb = {
       // FPM runs outside the staged app directory, so source paths must be absolute.
       fpm: [
-        `${path.join(repoRoot, "apps/desktop/resources/linux/ai.riparian.racode.metainfo.xml")}=/usr/share/metainfo/ai.riparian.racode.metainfo.xml`,
-        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/racode/copyright`,
+        `${path.join(repoRoot, `apps/desktop/resources/linux/${identity.linuxMetainfoId}.metainfo.xml`)}=/usr/share/metainfo/${identity.linuxMetainfoId}.metainfo.xml`,
+        `${path.join(repoRoot, "LICENSE")}=/usr/share/doc/${identity.packageName}/copyright`,
       ],
       // Debian 13 and Ubuntu 24.04 use 64-bit-time names; retain old-name fallbacks.
       depends: [
@@ -3789,6 +3900,127 @@ export const validateLinuxPackagedPayload = Effect.fn(
   );
 });
 
+const decodeBundleSourceMap = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ sources: Schema.Array(Schema.NullOr(Schema.String)) })),
+);
+
+const readEditionStamp = Effect.fn("readEditionStamp")(function* (bundleDir: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stampPath = path.join(bundleDir, RIPARIAN_EDITION_STAMP);
+  const text = (yield* fs.exists(stampPath)) ? yield* fs.readFileString(stampPath) : undefined;
+  return parseRiparianEditionStamp(text);
+});
+
+/** Fails when any build input was built as another edition, including under --skip-build. */
+export const assertBuildInputEditions = Effect.fn("assertBuildInputEditions")(function* (
+  edition: RiparianEdition,
+  inputs: ReadonlyArray<{ readonly artifact: string; readonly artifactPath: string }>,
+) {
+  for (const input of inputs) {
+    const found = yield* readEditionStamp(input.artifactPath);
+    if (found !== edition) {
+      return yield* new RiparianEditionMismatchError({ ...input, expected: edition, found });
+    }
+  }
+});
+
+/**
+ * A CLI archive joins a separately built `t3` executable and web client, so each carries its own
+ * stamp: `client/` its bundle's, and the archive root the executable's.
+ */
+export const assertWslRuntimeArchiveEdition = Effect.fn("assertWslRuntimeArchiveEdition")(
+  function* (archivePath: string, edition: RiparianEdition) {
+    const listing = yield* spawnAndCollectOutput(ChildProcess.make("tar", ["-tzf", archivePath]));
+    const members = parseWslRuntimeArchiveMembers(listing.stdout);
+    const parts = [
+      {
+        artifact: "wsl-runtime",
+        stampMember: members.find(
+          (member) => member.split("/").slice(-2).join("/") === `client/${RIPARIAN_EDITION_STAMP}`,
+        ),
+      },
+      {
+        artifact: "wsl-runtime t3 executable",
+        stampMember: members.find((member) => {
+          const segments = member.split("/");
+          return segments.length === 2 && segments[1] === RIPARIAN_EDITION_STAMP;
+        }),
+      },
+    ];
+    for (const { artifact, stampMember } of parts) {
+      const stamp =
+        stampMember === undefined
+          ? undefined
+          : (yield* spawnAndCollectOutput(
+              ChildProcess.make("tar", ["-xzOf", archivePath, stampMember]),
+            )).stdout;
+      const found = parseRiparianEditionStamp(stamp);
+      if (listing.exitCode !== 0 || found !== edition) {
+        return yield* new RiparianEditionMismatchError({
+          artifact,
+          artifactPath: archivePath,
+          expected: edition,
+          found: listing.exitCode === 0 ? found : null,
+        });
+      }
+    }
+  },
+);
+
+const listFilesRecursively = Effect.fn("listFilesRecursively")(function* (root: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (!(yield* fs.exists(root))) return [] as string[];
+  return (yield* fs.readDirectory(root, { recursive: true })).map((entry) =>
+    path.join(root, entry),
+  );
+});
+
+/**
+ * RA Code On-Prem must ship no Clerk code: no Clerk module in any bundle's source maps, no Clerk
+ * or Turnstile reference in bundle code, and no staged Clerk package for the app or server.
+ */
+export const assertOnPremBundleHasNoClerk = Effect.fn("assertOnPremBundleHasNoClerk")(
+  function* (input: {
+    readonly bundleDirs: ReadonlyArray<string>;
+    readonly stagedNodeModules: ReadonlyArray<string>;
+    readonly stagedDependencies: Readonly<Record<string, unknown>>;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const findings: string[] = findClerkDependencies(input.stagedDependencies).map(
+      (name) => `staged dependency ${name}`,
+    );
+    for (const bundleDir of input.bundleDirs) {
+      for (const file of yield* listFilesRecursively(bundleDir)) {
+        if (file.split(path.sep).includes("node_modules")) continue;
+        if (file.endsWith(".map")) {
+          const sources = yield* decodeBundleSourceMap(yield* fs.readFileString(file)).pipe(
+            Effect.map((sourceMap) => sourceMap.sources),
+            Effect.orElseSucceed(() => [] as ReadonlyArray<string | null>),
+          );
+          for (const source of findClerkSourceModules(sources)) {
+            findings.push(`${file}: bundles ${source}`);
+          }
+        } else if (/\.(?:c|m)?js$/u.test(file)) {
+          for (const reference of findCloudOnlyRuntimeReferences(yield* fs.readFileString(file))) {
+            findings.push(`${file}: references ${reference}`);
+          }
+        }
+      }
+    }
+    for (const nodeModules of input.stagedNodeModules) {
+      const clerkDir = path.join(nodeModules, "@clerk");
+      if (yield* fs.exists(clerkDir)) findings.push(`${clerkDir}: staged`);
+    }
+    if (findings.length > 0) {
+      return yield* new OnPremBundleContainsClerkError({ findings });
+    }
+    yield* Effect.log("[desktop-artifact] Verified the On-Prem package carries no Clerk code.");
+  },
+);
+
 const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(function* (
   options: ResolvedBuildOptions,
 ) {
@@ -3856,7 +4088,12 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     resolvedServerDependencies,
   );
   const resolvedDesktopRuntimeDependencies = yield* Effect.try({
-    try: () => resolveDesktopRuntimeDependencies(desktopPackageJson.dependencies, workspaceCatalog),
+    try: () =>
+      resolveDesktopRuntimeDependencies(
+        desktopPackageJson.dependencies,
+        workspaceCatalog,
+        options.edition,
+      ),
     catch: (cause) =>
       new DesktopBuildDependencyResolutionError({
         kind: "desktop-runtime",
@@ -3885,7 +4122,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
 
   if (!options.skipBuild) {
     yield* Effect.log("[desktop-artifact] Building desktop/server/web artifacts...");
-    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose);
+    yield* buildDesktopBundlesUnlocked(repoRoot, appVersion, options.verbose, options.edition);
   }
 
   const requiredBuildInputs = [
@@ -3900,6 +4137,19 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         buildCommand: "vp run build:desktop",
       });
     }
+  }
+
+  // Bundles from an earlier build of the other edition must never be packaged under this one.
+  yield* assertBuildInputEditions(options.edition, [
+    { artifact: "desktop-dist", artifactPath: distDirs.desktopDist },
+    { artifact: "server-dist", artifactPath: distDirs.serverDist },
+    { artifact: "bundled-server-client", artifactPath: path.dirname(bundledClientEntry) },
+  ]);
+  if (
+    options.wslRuntime !== undefined &&
+    bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime })
+  ) {
+    yield* assertWslRuntimeArchiveEdition(options.wslRuntime, options.edition);
   }
 
   // Inlined native loaders resolve relative to the bundle and can silently fall back to slower JS; reject them.
@@ -3983,7 +4233,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "mac" && options.target === "dmg") {
     yield* stageDesktopDmgBackground(
       stageResourcesDir,
-      resolveDesktopUpdateChannel(appVersion),
+      resolveDesktopDmgBackgroundVariant(resolveDesktopUpdateChannel(appVersion), options.edition),
       options.verbose,
     );
   }
@@ -4038,7 +4288,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
 
   const configuredMacPasskeySigning =
-    options.platform === "mac" && options.signed
+    options.platform === "mac" && options.signed && options.edition === "cloud"
       ? yield* Effect.try({
           try: () => resolveMacPasskeySigningConfiguration(loadRepoEnv({ repoRoot })),
           catch: MacPasskeySigningConfigurationResolutionError.fromCause,
@@ -4095,7 +4345,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       ? path.join(stageAppDir, WINDOWS_SERVER_RESOURCE_SOURCE_DIR, WINDOWS_SERVER_ASAR_RESOURCE)
       : undefined;
   const stagePackageJson: StagePackageJson = {
-    name: "racode",
+    // Names the macOS Keychain "Safe Storage" item and the .deb package, so editions keep apart.
+    name: getRiparianEditionIdentity(options.edition).packageName,
     version: appVersion,
     buildVersion: appVersion,
     t3codeCommitHash: commitHash,
@@ -4124,6 +4375,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         : undefined,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
+      options.edition,
     ),
     dependencies: stageDependencies,
     devDependencies: {
@@ -4159,7 +4411,9 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     }),
     { label: "vp install --prod", verbose: options.verbose },
   );
-  yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
+  if (options.edition === "cloud") {
+    yield* stageClerkPasskeyNativeBinaries(stageAppDir, options.platform, options.arch);
+  }
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
 
   if (options.platform === "win" && windowsServerAsarPath) {
@@ -4193,6 +4447,17 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
       sourceArchivePath: options.wslRuntime,
       archivePath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_EXTRA_RESOURCE.from),
       hashPath: path.join(stageAppDir, WSL_RUNTIME_ARCHIVE_HASH_EXTRA_RESOURCE.from),
+    });
+  }
+
+  if (options.edition === "onprem") {
+    yield* assertOnPremBundleHasNoClerk({
+      bundleDirs: [distDirs.desktopDist, distDirs.serverDist],
+      stagedNodeModules: [
+        path.join(stageAppDir, "node_modules"),
+        ...(options.platform === "win" ? [path.join(stageRoot, "server", "node_modules")] : []),
+      ],
+      stagedDependencies: stageDependencies,
     });
   }
 
@@ -4285,7 +4550,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "win") {
     yield* validateWindowsPackagedPayload({
       stageDistDir,
-      appExecutableName: `${resolveDesktopProductName(appVersion)}.exe`,
+      appExecutableName: resolveWindowsAppExecutableName(appVersion, options.edition),
       targetArch: options.arch,
       appVersion,
       expectWslRuntime: bundlesWslRuntime({
@@ -4302,6 +4567,8 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   if (options.platform === "mac" && options.arch === "arm64" && hostPlatform === "darwin") {
     yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
+
+  yield* addDatabaseMigrationToUpdateManifests(stageDistDir, latestServerMigrationId(repoRoot));
 
   const copiedArtifacts = yield* copyDesktopBuildArtifacts(
     stageDistDir,
@@ -4418,6 +4685,12 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   mockUpdateServerPort: Flag.Int("mock-update-server-port").pipe(
     Flag.withSchema(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }))),
     Flag.withDescription("Mock update server port (env: T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT)."),
+    Flag.optional,
+  ),
+  edition: Flag.Literals("edition", RIPARIAN_EDITIONS).pipe(
+    Flag.withDescription(
+      "RA Code edition to build: cloud (Clerk sign-in) or onprem (Riparian sign-in, no Clerk) (env: RIPARIAN_EDITION).",
+    ),
     Flag.optional,
   ),
   wslRuntime: Flag.String("wsl-runtime").pipe(

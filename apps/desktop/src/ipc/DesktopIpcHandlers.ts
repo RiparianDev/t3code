@@ -39,6 +39,7 @@ import {
   getUpdateState,
   installUpdate,
   setUpdateChannel,
+  inspectUpdateChannel,
 } from "./methods/updates.ts";
 import {
   getAppBranding,
@@ -100,6 +101,11 @@ import {
   uninstallCliCommand,
   addCliCommandToPath,
 } from "./methods/cliCommand.ts";
+import {
+  getRiparianServerConfig,
+  riparianAuthRequest,
+  setRiparianServerConfig,
+} from "./methods/riparian.ts";
 
 export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers")(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
@@ -113,6 +119,9 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handleSync(takeLegacyLocalStorage);
   yield* ipc.handle(completeLegacyLocalStorage);
   yield* ipc.handleSync(getAppBranding);
+  yield* ipc.handleSync(getRiparianServerConfig);
+  yield* ipc.handle(setRiparianServerConfig);
+  yield* ipc.handle(riparianAuthRequest);
   yield* ipc.handleSync(isCustomFrontend);
   yield* ipc.handle(restoreBundledFrontend);
   yield* ipc.handle(chooseCustomFrontend);
@@ -194,6 +203,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(downloadUpdate);
   yield* ipc.handle(installUpdate);
   yield* ipc.handle(checkForUpdate);
+  yield* ipc.handle(inspectUpdateChannel);
   yield* ipc.handle(getCliCommandState);
   yield* ipc.handle(installCliCommand);
   yield* ipc.handle(uninstallCliCommand);

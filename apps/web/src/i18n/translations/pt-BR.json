@@ -9200,10 +9200,19 @@
   "857a246a038cdef7": "O projeto não apareceu no app para desktop.",
   "408c27891222a45e": [["organization"], " desativou os dados de uso do produto."],
   "004b2b37fbbf025e": ["Gerenciado por ", ["organization"], "."],
-  "32fc030f2962f0cf": "Conecte-se a este servidor para verificar as versões.",
-  "14cba9a2080ebbc9": "Este servidor não permite consultas ao registro. Atualize-o antes de trocar de canal.",
-  "5d381e48fec89417": "Não foi possível verificar o registro npm deste ambiente. Verifique a conexão e as configurações do registro.",
-  "86fc7cdafcf9b958": "Conecte-se a um servidor para verificar as versões.",
+  "ee41ab815322b1d2": "As atualizações vêm apenas do canal Stable do servidor Riparian deste app.",
+  "e1256cd80064ed97": "Esta build só é atualizada pelo canal Stable.",
+  "d36d1f7bec935e28": [
+    "Não foi possível ler a versão ",
+    ["label"],
+    " do feed de atualizações deste app."
+  ],
+  "7c9637161b8f05af": [
+    "Este app não pode mudar: ",
+    ["version"],
+    " não é mais recente que este app, e o RA Code nunca instala uma versão anterior."
+  ],
+  "f5acf326a7c58f2d": "já executa esta versão ou uma mais recente",
   "b7aedb07ed89a954": "Não foi possível saber se este ambiente roda neste computador.",
   "6f0b47519a5e3916": "O encaminhamento de portas precisa do app para desktop.",
   "e92a5ec017519378": [
@@ -20691,11 +20700,6 @@
   "aa30e856573729b0": "Blocos de código, diffs, pré-visualizações de arquivos e o terminal.",
   "08b028810a47dcf4": "Tipografia",
   "a1fdf30827883729": ["Família de ", ["title"]],
-  "f185179de4cad4e1": [
-    "Não foi possível encontrar a versão mais recente de ",
-    ["label"],
-    " no registro npm deste ambiente."
-  ],
   "6809d46f90948c8f": "Verificando versões…",
   "9009d3dd5fa62bb6": ["Não foi possível mudar para ", ["label"]],
   "c92ee2b4eb62994b": ["Este app não baixou nada, nem ", ["version"], " nem mais recente."],
@@ -21728,7 +21732,6 @@
     " as tenha."
   ],
   "95e8a42009e3e264": "Este app não pode mudar: o servidor dele não está conectado, então o banco de dados não pode ser verificado.",
-  "87bfe43f232120be": ["execute `", ["command"], "` lá"],
   "57b3e781016d3dff": "roda uma build de pré-visualização",
   "c046472a4d7893f5": "mude o canal de atualização nessa máquina",
   "a939bb5278f574b8": "mude o app para Mac naquele Mac",
@@ -23316,5 +23319,62 @@
   "906ff163a619191c": "Usar um código de pareamento em vez disso",
   "fd57ce952a2aa416": "opcional",
   "22061727f95c9104": "Script de verificação",
-  "b751a2090c6d9411": "Executa antes de cada execução agendada. O agente só começa se o script terminar com 0."
+  "b751a2090c6d9411": "Executa antes de cada execução agendada. O agente só começa se o script terminar com 0.",
+  "117147afd4894f88": "Welcome to RA Code On-Prem",
+  "9760bb72f014c0be": "Enter your Riparian server's address. RA Code restarts to connect to it.",
+  "6fdfc3244544b44a": [
+    "Sign in to",
+    " ",
+    {
+      "t": "span",
+      "i": 1,
+      "c": {
+        "i": 2,
+        "v": "v"
+      }
+    },
+    " ",
+    "to connect your environments."
+  ],
+  "82e33ffb8bf7011d": "Change server",
+  "63d2c9e4a278a9ed": "Could not save the server.",
+  "1fb96b572b7eef27": "Same as the server",
+  "ba199e0e87c89abc": "Riparian server URL",
+  "39ca5887a514d28b": "Use an HTTPS address, or HTTP on a private network, with no path.",
+  "e06b2690b3038cc4": "Server found.",
+  "6b62581e7e718f00": "Could not reach that server.",
+  "ede7f4ecf52349af": "Relay URL (optional)",
+  "ff128be84f71ee1f": "Use a separate relay URL",
+  "63df00e96bb046c8": "Skip for now",
+  "39b59c72da37f016": "Check server",
+  "c404674ac931b4cd": "Connecting…",
+  "def49c45703c6565": "Save and connect",
+  "9d9e8b2ecd90e00a": "Could not clear the server.",
+  "fd659325de334798": "Riparian server",
+  "e307ebe1b08592dc": "Not set up. Set your Riparian server to sign in and connect.",
+  "0196e867b6fd5734": [["serverUrl"], ", relay ", ["relayUrl"], ". Changing it restarts the app."],
+  "9ec7f766c68c03cf": [["serverUrl"], ". Changing it restarts the app."],
+  "4f113bb0bc732b3d": "Clear",
+  "8536c096408c9e01": "Change",
+  "ca68e708f6306ec7": "Email and password are required.",
+  "22cc8ec9a480bfc6": "Passwords do not match.",
+  "ca36718935827240": "Invalid email or password.",
+  "b21effa8ae522492": "Could not create admin account.",
+  "7652522c9c29cff8": "Could not reach the Riparian authentication server.",
+  "dc096214c9acd5c7": "Account settings",
+  "a91d4362c01c9c8c": "Account menu",
+  "f2f4ad665f08cb4b": "Set up your Riparian server",
+  "8a990cc5e82eb972": "Enter your Riparian server's address to sign in. RA Code restarts to connect.",
+  "184ed832c00d2102": "Create admin account",
+  "d9459cad30583cbc": "Sign in with your RiparianAi account to connect your RA Code environments.",
+  "273a8238307c9236": "Set up the initial administrator account for this RiparianAi Code instance.",
+  "effdcd633af15789": "Email",
+  "81f4dd9973774d67": "Password",
+  "6b325697edf94b1c": "Confirm password",
+  "5ef6a0a3f2f7a150": "Signing in…",
+  "a9259586993dea80": "Creating…",
+  "8450121ebdfa1dae": "Create account",
+  "5a024bcc743beb2d": "No email",
+  "96b06111db9d6b93": "Account ID",
+  "b40217dc5989ea0e": "Manage account"
 }

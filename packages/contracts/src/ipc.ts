@@ -120,6 +120,46 @@ export const DesktopAppBrandingSchema = Schema.Struct({
   displayName: Schema.String,
 });
 
+export const RiparianEditionSchema = Schema.Literals(["cloud", "onprem"]);
+export type RiparianEditionName = typeof RiparianEditionSchema.Type;
+
+/** RA Code On-Prem's Riparian server and relay origins, as the desktop host resolves them. */
+export const RiparianServerConfigSchema = Schema.Struct({
+  serverUrl: Schema.NullOr(Schema.String),
+  relayUrl: Schema.NullOr(Schema.String),
+});
+export type RiparianServerConfig = typeof RiparianServerConfigSchema.Type;
+
+/** The only Riparian auth endpoints the On-Prem desktop host requests for its renderer. */
+export const RiparianAuthPathSchema = Schema.Literals([
+  "/api/v1/auth/status",
+  "/api/v1/auth/login",
+  "/api/v1/auth/setup",
+  "/api/v1/auth/logout",
+  "/api/v1/auth/relay-token",
+]);
+export type RiparianAuthPath = typeof RiparianAuthPathSchema.Type;
+
+export const RiparianAuthRequestSchema = Schema.Struct({
+  path: RiparianAuthPathSchema,
+  method: Schema.Literals(["GET", "POST"]),
+  /** JSON request body. */
+  body: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(16_384))),
+  /** Bearer session token for `serverUrl`. */
+  sessionToken: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4_096))),
+  /** The saved server the request is for; the host refuses it unless that is still the configured one. */
+  serverUrl: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2_048))),
+  /** A server not yet saved, probed only through `/api/v1/auth/status` during setup. */
+  candidateServerUrl: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(2_048))),
+});
+export type RiparianAuthRequest = typeof RiparianAuthRequestSchema.Type;
+
+export const RiparianAuthResponseSchema = Schema.Struct({
+  status: Schema.Int,
+  body: Schema.String,
+});
+export type RiparianAuthResponse = typeof RiparianAuthResponseSchema.Type;
+
 export const DesktopSnapShotMode = Schema.Literals(["direct", "portal", "unavailable"]);
 export type DesktopSnapShotMode = typeof DesktopSnapShotMode.Type;
 
@@ -297,6 +337,8 @@ export interface DesktopUpdateState {
   notAppliedVersion?: string;
   /** Off only because a managed policy rules out this channel; switching channels turns it on. */
   channelBlockedByPolicy?: true;
+  /** False when this build never offers Nightly, as RA Code On-Prem and Prod Cloud builds. */
+  nightlyAvailable?: boolean;
   /** The check failed only because this build's track differs from the saved `channel`. */
   trackMismatch?: { readonly buildChannel: DesktopUpdateChannel };
 }
@@ -343,6 +385,7 @@ export const DesktopUpdateStateSchema = Schema.Struct({
   canRetry: Schema.Boolean,
   notAppliedVersion: Schema.optionalKey(Schema.String),
   channelBlockedByPolicy: Schema.optionalKey(Schema.Literal(true)),
+  nightlyAvailable: Schema.optionalKey(Schema.Boolean),
   trackMismatch: Schema.optionalKey(Schema.Struct({ buildChannel: DesktopUpdateChannelSchema })),
 });
 
@@ -378,6 +421,18 @@ export interface DesktopUpdateCheckResult {
 export const DesktopUpdateCheckResultSchema = Schema.Struct({
   checked: Schema.Boolean,
   state: DesktopUpdateStateSchema,
+});
+
+/** What a channel's signed update manifest offers, for reviewing a track switch. */
+export interface DesktopUpdateChannelRelease {
+  version: string;
+  /** The highest database migration the release's server runs, when its manifest names it. */
+  databaseMigration: number | null;
+}
+
+export const DesktopUpdateChannelReleaseSchema = Schema.Struct({
+  version: Schema.String,
+  databaseMigration: Schema.NullOr(Schema.Number),
 });
 
 export const PRIMARY_LOCAL_ENVIRONMENT_ID = "primary";
@@ -1133,6 +1188,14 @@ export interface DesktopBridge {
     readonly relayUrl: string;
   } | null;
   getAppBranding: () => DesktopAppBranding | null;
+  /** The RA Code edition this desktop build was compiled as. */
+  readonly riparianEdition?: RiparianEditionName;
+  /** RA Code On-Prem's resolved server config; `null` on Cloud or before the host answers. */
+  getRiparianServerConfig?: () => RiparianServerConfig | null;
+  /** Saves On-Prem server and relay origins (`null` clears) and relaunches when they change. */
+  setRiparianServerConfig?: (config: RiparianServerConfig) => Promise<RiparianServerConfig>;
+  /** Sends an allowlisted Riparian auth request from the main process (On-Prem only). */
+  riparianAuthRequest?: (request: RiparianAuthRequest) => Promise<RiparianAuthResponse>;
   getDatabaseMigrationProgress?: () => Promise<DatabaseMigrationProgress | null>;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
   getRelayTelemetryEnabled: () => boolean | null;
@@ -1258,6 +1321,8 @@ export interface DesktopBridge {
     minimumVersion?: string,
   ) => Promise<DesktopUpdateState>;
   checkForUpdate: () => Promise<DesktopUpdateCheckResult>;
+  /** Reads a channel's verified release from the app's own update feed, without offering it. */
+  inspectUpdateChannel: (channel: DesktopUpdateChannel) => Promise<DesktopUpdateChannelRelease>;
   downloadUpdate: () => Promise<DesktopUpdateActionResult>;
   /** With a version, installs only that downloaded build. */
   installUpdate: (expectedVersion?: string) => Promise<DesktopUpdateActionResult>;

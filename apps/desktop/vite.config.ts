@@ -8,13 +8,21 @@ import { Rolldown } from "vite-plus/pack";
 
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
+import { resolveRiparianUpdateBuildConfig } from "../../scripts/lib/riparian-update-config.ts";
 
 const repoEnv = loadRepoEnv();
+const riparianEdition = resolveBuildRiparianEdition(repoEnv);
+const riparianUpdateConfig = resolveRiparianUpdateBuildConfig({
+  env: repoEnv,
+  edition: riparianEdition,
+});
 const domTests = ["src/preview/PickPreload.test.ts"];
 
 // Install only bundle externals; the server bundle already carries its dependency tree.
 const isMainProcessExternal = (id: string) =>
-  id === "electron" || id.startsWith("electron/") || isDesktopRuntimeExternalDependency(id);
+  id === "electron" ||
+  id.startsWith("electron/") ||
+  isDesktopRuntimeExternalDependency(id, riparianEdition);
 const shouldLaunchElectronAfterPack = process.env.T3CODE_DESKTOP_DEV === "1";
 // tsdown runs onSuccess through a shell. dash forks instead of exec'ing the last command, which
 // would leave an `sh` between `vp pack` and the supervisor and hide `vp pack` dying from it.
@@ -33,8 +41,44 @@ const connectConfig: DesktopBridge["connectConfig"] =
 const publicConfigDefine = {
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(clerkPublishableKey ?? ""),
   __T3CODE_BUILD_CONNECT_CONFIG__: JSON.stringify(connectConfig),
-  __T3CODE_BUILD_RIPARIAN_EDITION__: JSON.stringify(resolveBuildRiparianEdition(repoEnv)),
+  __T3CODE_BUILD_RIPARIAN_EDITION__: JSON.stringify(riparianEdition),
+  __T3CODE_BUILD_RIPARIAN_UPDATE_FEED_URL__: JSON.stringify(riparianUpdateConfig.feedUrl),
+  __T3CODE_BUILD_RIPARIAN_UPDATE_ALLOW_NIGHTLY__: JSON.stringify(riparianUpdateConfig.allowNightly),
+  __T3CODE_BUILD_RIPARIAN_UPDATE_PUBLIC_KEYS__: JSON.stringify(
+    riparianUpdateConfig.updatePublicKeys,
+  ),
+  __T3CODE_BUILD_RIPARIAN_RELEASE_PUBLIC_KEYS__: JSON.stringify(
+    riparianUpdateConfig.releasePublicKeys,
+  ),
 };
+
+const CLERK_BRIDGE_MODULE = /[\\/]riparian[\\/](clerkMainBridge|clerkPreloadBridge)\.ts$/;
+
+/**
+ * On-Prem builds swap the Clerk bridges for their `.onprem.ts` stubs and fail on any other Clerk
+ * import, so no Clerk code reaches the bundle. Every build stamps its edition beside the bundle.
+ */
+const riparianEditionPlugin = (stamp: boolean): Rolldown.Plugin => ({
+  name: "riparian:edition",
+  async resolveId(source, importer, options) {
+    if (riparianEdition !== "onprem") return null;
+    if (source.startsWith("@clerk/")) {
+      this.error(`RA Code On-Prem must not bundle ${source} (imported by ${importer ?? "entry"}).`);
+    }
+    if (!importer || !source.includes("clerk")) return null;
+    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
+    if (resolved === null || !CLERK_BRIDGE_MODULE.test(resolved.id)) return null;
+    return resolved.id.replace(/\.ts$/, ".onprem.ts");
+  },
+  generateBundle() {
+    if (!stamp) return;
+    this.emitFile({
+      type: "asset",
+      fileName: "riparian-edition.json",
+      source: `${JSON.stringify({ edition: riparianEdition })}\n`,
+    });
+  },
+});
 
 const PAGE_WORLD_MODULE = /[\\/]src[\\/]preview[\\/]PageWorld\.ts$/;
 
@@ -104,6 +148,7 @@ export default defineConfig({
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
       define: publicConfigDefine,
+      plugins: [riparianEditionPlugin(true)],
       // Main only uses a small set of schemas; avoid pulling unused client/RPC re-exports at boot.
       inputOptions: {
         treeshake: {
@@ -133,6 +178,7 @@ export default defineConfig({
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
       define: publicConfigDefine,
+      plugins: [riparianEditionPlugin(false)],
       entry: [
         "src/backend/DesktopBackendRecoveryWorker.ts",
         "src/electron/WindowsForegroundFocusWorker.ts",
@@ -167,10 +213,13 @@ export default defineConfig({
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
       define: publicConfigDefine,
+      plugins: [riparianEditionPlugin(false)],
       entry: ["src/preload.ts"],
       deps: {
         // Sandboxed preloads cannot resolve imports inside ASAR; bundle Clerk's bridge.
-        alwaysBundle: (id) => id === "@clerk/electron" || id.startsWith("@clerk/electron/"),
+        alwaysBundle: (id) =>
+          riparianEdition === "cloud" &&
+          (id === "@clerk/electron" || id.startsWith("@clerk/electron/")),
       },
     },
     {

@@ -369,6 +369,119 @@ describe("relay environment authentication", () => {
   });
 });
 
+describe("relay environment link status", () => {
+  const principal = {
+    credentialId: "credential-1",
+    environmentId: "environment-1",
+    environmentPublicKey: "public-key",
+  };
+
+  const linkStatus = (input: {
+    readonly authenticate: EnvironmentCredentials.EnvironmentCredentials["Service"]["authenticate"];
+    readonly environmentId?: string;
+    readonly authorization?: string;
+  }) =>
+    Effect.acquireRelease(
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(
+          HttpApiBuilder.layer(HttpApi.make("RelayApi").add(RelayApi.groups.serverLinkStatus)).pipe(
+            Layer.provide(RelayHttpApi.layerServerLinkStatusApi),
+            Layer.provide(
+              RelayHttpApi.layerEnvironmentUncachedAuth.pipe(
+                Layer.provide(
+                  Layer.mock(EnvironmentCredentials.EnvironmentCredentials, {
+                    authenticate: input.authenticate,
+                  }),
+                ),
+              ),
+            ),
+            Layer.provide(HttpServer.layerServices),
+          ),
+          { disableLogger: true },
+        ),
+      ),
+      (app) => Effect.promise(() => app.dispose()),
+    ).pipe(
+      Effect.flatMap((app) =>
+        Effect.promise(async () => {
+          const response = await app.handler(
+            new Request(
+              `https://relay.example.test/v1/environments/${input.environmentId ?? "environment-1"}/link`,
+              { headers: { authorization: input.authorization ?? "Bearer t3env_live" } },
+            ),
+          );
+          return {
+            status: response.status,
+            cacheControl: response.headers.get("cache-control"),
+            pragma: response.headers.get("pragma"),
+            body: (await response.json()) as Record<string, unknown>,
+          };
+        }),
+      ),
+      Effect.scoped,
+    );
+
+  it.effect("confirms an active link without the accepted-credential cache", () =>
+    Effect.gen(function* () {
+      const calls: Array<unknown> = [];
+      const response = yield* linkStatus({
+        authenticate: (token, options) => {
+          calls.push({ token, options });
+          return Effect.succeedSome(principal);
+        },
+      });
+
+      expect(response).toEqual({
+        status: 200,
+        cacheControl: "no-store",
+        pragma: "no-cache",
+        body: { ok: true },
+      });
+      expect(calls).toEqual([{ token: "t3env_live", options: { bypassCache: true } }]);
+    }),
+  );
+
+  it.effect("rejects revoked credentials and other environments as not authorized", () =>
+    Effect.gen(function* () {
+      for (const response of [
+        yield* linkStatus({ authenticate: () => Effect.succeedNone }),
+        yield* linkStatus({
+          authenticate: () => Effect.succeedSome(principal),
+          environmentId: "environment-2",
+        }),
+      ]) {
+        expect(response).toMatchObject({
+          status: 401,
+          cacheControl: "no-store",
+          pragma: "no-cache",
+          body: { code: "auth_invalid", reason: "not_authorized" },
+        });
+      }
+    }),
+  );
+
+  it.effect("reports credential lookup failures as persistence errors", () =>
+    Effect.gen(function* () {
+      const response = yield* linkStatus({
+        authenticate: () =>
+          Effect.fail(
+            new EnvironmentCredentials.EnvironmentCredentialAuthenticatePersistenceError({
+              stage: "lookup-credential",
+              cause: "database unavailable",
+            }),
+          ),
+      });
+
+      expect(response).toMatchObject({
+        status: 500,
+        cacheControl: "no-store",
+        pragma: "no-cache",
+        body: { code: "internal_error", reason: "persistence_failed" },
+      });
+    }),
+  );
+});
+
 function layerRelayUnlinkTest(input?: {
   readonly withTransaction?: RelayDb.RelayTransactions["Service"]["withTransaction"];
   readonly getForUser?: EnvironmentLinks.EnvironmentLinks["Service"]["getForUser"];
@@ -890,6 +1003,100 @@ describe("relay environment unlink", () => {
         }),
       ),
     );
+  });
+
+  it.effect("force-disconnects active connectors when unlinking through the client route", () => {
+    const deprovisionRequests: Array<
+      Parameters<ManagedEndpointProvider.ManagedEndpointProvider["Service"]["deprovision"]>[0]
+    > = [];
+    const deprovisionTarget = {
+      userId: "user-1",
+      environmentId: "environment-1",
+      hostname: "environment-1.example.test",
+      tunnelId: "tunnel-1",
+      tunnelName: "environment-1-tunnel",
+      dnsRecordId: "dns-1",
+      readyAt: "2026-07-28T00:00:00.000Z",
+      origin: { localHttpHost: "127.0.0.1", localHttpPort: 3773 },
+      updatedAt: "generation-before-unlink",
+      generation: 1,
+      tunnelReleasedAt: null,
+    } satisfies ManagedEndpointProvider.ManagedEndpointDeprovisionTarget;
+    const unlinkServices = layerRelayUnlinkTest({
+      getForUser: () => Effect.succeed(linkedEnvironmentRecord),
+      revokeForUser: () => Effect.succeed(true),
+      prepareDeprovision: () => Effect.succeed(deprovisionTarget),
+      deprovision: (request) => {
+        deprovisionRequests.push(request);
+        return request.forceDisconnect === true
+          ? Effect.succeed(true)
+          : Effect.fail(
+              new ManagedEndpointProvider.ManagedEndpointDeprovisioningFailed({
+                userId: request.userId,
+                environmentId: request.environmentId,
+                stage: "delete-tunnel",
+                cause: new Error("tunnel has active connections"),
+              }),
+            );
+      },
+    });
+    const layerHandlers = RelayHttpApi.layerClientApi.pipe(
+      HttpRouter.provideRequest(unlinkServices),
+      Layer.provide(
+        Layer.mergeAll(
+          unlinkServices,
+          Layer.succeed(RelayConfiguration.RelayConfiguration, relaySettings),
+          NodeCryptoLayer.layer,
+          Layer.mock(RelayTokens.RelayTokens, { resolveDpopAccessTokenScopes: () => null }),
+          Layer.mock(EnvironmentLinker.EnvironmentLinker, {}),
+          Layer.mock(Devices.Devices, {}),
+          Layer.mock(T3ChatAccounts.T3ChatAccounts, { available: false }),
+          Layer.mock(ManagedTunnelLimits.ManagedTunnelLimits, {}),
+          Layer.mock(HostRequests.HostRequests, {}),
+        ),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(RelayClientAuth, {
+          clientBearer: (effect) =>
+            Effect.provideService(effect, RelayClientPrincipal, {
+              userId: "user-1",
+              token: "test-token",
+            }),
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const app = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          HttpRouter.toWebHandler(
+            HttpApiBuilder.layer(HttpApi.make("RelayApi").add(RelayApi.groups.client)).pipe(
+              Layer.provide(layerHandlers),
+              Layer.provide(HttpServer.layerServices),
+            ),
+            { disableLogger: true },
+          ),
+        ),
+        (app) => Effect.promise(() => app.dispose()),
+      );
+      const response = yield* Effect.promise(() =>
+        app.handler(
+          new Request("https://relay.example.test/v1/client/environment-links/environment-1", {
+            method: "DELETE",
+            headers: { authorization: "Bearer test-token" },
+          }),
+        ),
+      );
+      expect(response.status).toBe(200);
+      expect(yield* Effect.promise(() => response.json())).toEqual({ ok: true });
+      expect(deprovisionRequests).toEqual([
+        {
+          userId: "user-1",
+          environmentId: "environment-1",
+          target: deprovisionTarget,
+          forceDisconnect: true,
+        },
+      ]);
+    }).pipe(Effect.scoped);
   });
 });
 
