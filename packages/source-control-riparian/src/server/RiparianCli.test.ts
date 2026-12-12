@@ -158,6 +158,44 @@ describe("RiparianCli", () => {
     }).pipe(harness.provide);
   });
 
+  it.effect("adds --empty to ra repo create only when asked", () => {
+    const harness = raHarness({
+      hosts: MIXED_HOSTS,
+      respond: (args) => ok(repo(args.includes("published") ? "published" : "seeded", "")),
+    });
+    return Effect.gen(function* () {
+      const cli = yield* RiparianCli.RiparianCli;
+      yield* cli.createRepository({ cwd: "/w", name: "seeded" });
+      yield* cli.createRepository({ cwd: "/w", name: "published", empty: true });
+      const creates = harness.runs.filter((run) => run.args.includes("create"));
+      assert.deepStrictEqual(creates[0]?.args.slice(-3), ["repo", "create", "seeded"]);
+      assert.deepStrictEqual(creates[1]?.args.slice(-4), [
+        "repo",
+        "create",
+        "published",
+        "--empty",
+      ]);
+    }).pipe(harness.provide);
+  });
+
+  it.effect("tells an ra too old for --empty to update", () => {
+    const harness = raHarness({
+      hosts: MIXED_HOSTS,
+      respond: () =>
+        fail(
+          "flag provided but not defined: -empty\nUsage of ra repo create:\n  -json\n    \tOutput JSON\nerror: flag provided but not defined: -empty",
+        ),
+    });
+    return Effect.gen(function* () {
+      const cli = yield* RiparianCli.RiparianCli;
+      const error = yield* Effect.flip(
+        cli.createRepository({ cwd: "/w", name: "published", empty: true }),
+      );
+      assert.strictEqual(error.reason, "outdated-tool");
+      assert.include(error.userFacingDetail ?? "", "ra update");
+    }).pipe(harness.provide);
+  });
+
   it.effect("refuses an invalid repository name before running ra", () => {
     const harness = raHarness({ hosts: MIXED_HOSTS, respond: () => ok({}) });
     return Effect.gen(function* () {

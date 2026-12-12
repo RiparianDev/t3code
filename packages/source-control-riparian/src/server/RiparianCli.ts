@@ -144,6 +144,12 @@ function classifyRaFailure(input: {
       ...(httpStatus === undefined ? {} : { httpStatus }),
     });
 
+  if (input.exitCode === 1 && /flag provided but not defined: -+empty\b/iu.test(text)) {
+    return fixed(
+      "outdated-tool",
+      "This `ra` is too old to publish an existing repository. Update it with `ra update`, then try again.",
+    );
+  }
   if (input.exitCode === 2 && /unknown (?:command|flag)/iu.test(text)) {
     return fixed(
       "outdated-tool",
@@ -212,9 +218,11 @@ export class RiparianCli extends Context.Service<
       },
       RiparianCliError
     >;
+    /** Creates a repository; with `empty`, one with no commits, ready for a first push. */
     readonly createRepository: (input: {
       readonly cwd: string;
       readonly name: string;
+      readonly empty?: boolean;
     }) => Effect.Effect<RiparianRepository, RiparianCliError>;
     /** The tenant slug `ra`'s token belongs to, when it can be verified. */
     readonly resolveTenant: (input: {
@@ -405,6 +413,7 @@ const make = Effect.gen(function* () {
   const createRepository = Effect.fn("RiparianCli.createRepository")(function* (input: {
     readonly cwd: string;
     readonly name: string;
+    readonly empty?: boolean;
   }) {
     const host = yield* requireHost("createRepository", input.cwd);
     if (!REPO_NAME_PATTERN.test(input.name)) {
@@ -422,7 +431,7 @@ const make = Effect.gen(function* () {
       cwd: input.cwd,
       operation: "createRepository",
       host,
-      args: ["repo", "create", input.name],
+      args: ["repo", "create", input.name, ...(input.empty ? ["--empty"] : [])],
     });
     const repo = yield* decode(RaRepoSchema, stdout, "createRepository", input.cwd);
     const tenant = yield* resolveTenant({ cwd: input.cwd, host, firstCloneUrl: repo.clone_url });

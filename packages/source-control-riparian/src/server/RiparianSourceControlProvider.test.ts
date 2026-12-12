@@ -270,7 +270,14 @@ describe("Riparian source control provider", () => {
         });
         assert.strictEqual(wrongTenant.reason, "invalid");
         assert.strictEqual(isPublic.reason, "invalid");
-        assert.strictEqual(harness.runs.filter((r) => r.args.includes("create")).length, 1);
+        const creates = harness.runs.filter((r) => r.args.includes("create"));
+        assert.strictEqual(creates.length, 1);
+        assert.deepStrictEqual(creates[0]?.args.slice(-4), [
+          "repo",
+          "create",
+          "new-repo",
+          "--empty",
+        ]);
       }),
     );
   });

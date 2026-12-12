@@ -382,7 +382,9 @@ export const make = Effect.gen(function* () {
             );
           }
         }
-        return cloneUrls(yield* cli.createRepository({ cwd: input.cwd, name: parsed.name }));
+        return cloneUrls(
+          yield* cli.createRepository({ cwd: input.cwd, name: parsed.name, empty: true }),
+        );
       },
       (effect, input) => effect.pipe(mapError("createRepository", input.cwd, input.repository)),
     ),
